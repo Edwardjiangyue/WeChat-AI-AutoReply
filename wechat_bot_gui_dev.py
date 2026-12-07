@@ -202,7 +202,6 @@ class WeChatBotGUI(tk.Tk):
                 "订阅号消息"
             ],
             "reply_delay_seconds": 0.0,
-            "check_interval_seconds": 0.8,
             "auto_focus_wechat": False,
             "ignored_keywords": [
                 "按住鼠标",
@@ -1095,27 +1094,47 @@ class WeChatBotGUI(tk.Tk):
         threading.Thread(target=_worker, daemon=True).start()
 
     def is_target_bot_process(self, proc):
+        """判定进程是否为开发版后台守护进程。
+
+        关键约束：只能比对「可执行文件名 / 脚本文件名 / 非路径参数」，绝不能拿整条
+        命令行（含路径）去匹配关键词。本项目的项目目录名就叫「微信AI自动回复」，
+        守护进程的命令行里必然带着这段路径，一旦连同路径做 GUI 关键词匹配，
+        守护进程就会被自己当成 GUI 排除掉 —— 状态永远显示「未启动」，
+        停止按钮也杀不掉真实进程，每点一次启动只会再叠加一个守护进程。
+        """
         try:
-            cmdline = proc.cmdline() or []
-            cmd_str = " ".join(str(c) for c in cmdline).lower()
             name = (proc.name() or '').lower()
+            try:
+                cmdline = proc.cmdline() or []
+            except Exception:
+                cmdline = []
+            tokens = []
+            for c in cmdline:
+                s = str(c).strip().strip('"').strip()
+                if not s:
+                    continue
+                if "\\" in s or "/" in s:
+                    s = os.path.basename(s.replace("\\", "/"))
+                tokens.append(s.lower())
+            sigs = [name] + tokens
+            joined = " ".join(sigs)
 
             # 1. 严格排除所有形态的 GUI 控制中心 (GUI 绝对豁免，优先判定)
             gui_keywords = [
                 "gui", "控制中心", "wechat_bot_gui",
                 "微信ai自动回复", "微信ai回复(开发版)", "微信ai回复（开发版）", "微信ai回复-开发版"
             ]
-            if any(k in name or k in cmd_str for k in gui_keywords):
+            if any(k in sig for k in gui_keywords for sig in sigs):
                 return False
 
             # 2. 严格排除稳定版与其它无关进程
-            if "稳定版" in cmd_str or "wechat_ai_bot_stable" in cmd_str:
+            if "稳定版" in joined or "wechat_ai_bot_stable" in joined:
                 return False
 
             # 3. 精准命中开发版后台守护核心 (源码模式与打包模式)
-            if "wechat_ai_bot_dev" in name or "wechat_ai_bot_dev.py" in cmd_str:
+            if "wechat_ai_bot_dev" in joined:
                 return True
-            if "wechat_ai_bot" in name and "微信ai回复_开发版" in cmd_str:
+            if "wechat_ai_bot" in joined and "微信ai回复_开发版" in joined:
                 return True
         except Exception:
             pass

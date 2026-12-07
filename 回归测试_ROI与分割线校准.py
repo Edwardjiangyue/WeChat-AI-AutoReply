@@ -16,6 +16,7 @@ import os
 import re
 import sys
 import time
+from unittest.mock import Mock
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -99,7 +100,19 @@ def build_synthetic_wechat_ui(W, H, sidebar_w, chat_start_x, header_h, input_h, 
 def run_all_tests():
     ns = extract_bot_symbols({
         "LAST_PROCESSED_SIGNATURE",
+        "STARTUP_HISTORY",
+        "selected_row_has_badge",
+        "log_throttled",
+        "_THROTTLE_LAST_TS",
+        "STARTUP_UNREAD",
+        "PENDING_REPLY_CACHE",
+        "cfg_float",
+        "is_chat_time_label",
+        "startup_chat_cutoff",
         "API_CONVERSATION_HISTORY",
+        "generate_ai_reply",
+        "clean_ai_reply",
+        "SEND_RETRY_GAP_SECONDS",
         "LAST_CLICKED_CANDIDATE_TIME",
         "SEND_FAIL_RETRY",
         "VOICE_CONVERTED_CACHE",
@@ -112,6 +125,8 @@ def run_all_tests():
         "LAST_SIDEBAR_OCR",
         "LAST_CHAT_OCR",
         "_LAST_CALIBRATED_LOG_KEY",
+        "_LAYOUT_PIXEL_CACHE",
+        "LAYOUT_FORCE_RECALIB_SECONDS",
         "BUILTIN_IGNORED_KEYWORDS",
         "reset_scan_caches",
         "_find_vertical_divider",
@@ -143,6 +158,22 @@ def run_all_tests():
     assert abs(lay1["header_h"] - 72) <= 2, f"header_h 偏差: {lay1}"
     assert abs(lay1["input_h"] - 240) <= 2, f"input_h 偏差: {lay1}"
     print(f"[PASS] 1. 浅色拖拽分隔条全校准通过: {lay1}")
+
+    # 同一段文字出现在系统标签和好友气泡里时，只保留好友消息。
+    parse_bubbles = ns["parse_chat_bubbles_chromatic"]
+    center_box = [(790, 102), (840, 102), (840, 122), (790, 122)]
+    friend_box = [(515, 140), (565, 140), (565, 160), (515, 160)]
+    weekdays = ["星期" + day for day in "一二三四五六日天"]
+    for label in ["15:30", "昨天", "前天", "12/04", "2026-12-04",
+                  "昨天 15:30", "2026-12-04 15:30", *weekdays]:
+        lines = [(center_box, label, 0.99), (friend_box, label, 0.99)]
+        bubbles = parse_bubbles(lines, img1, lay1)
+        assert [(b["text"], b["is_incoming"], b["first_y"]) for b in bubbles] == [
+            (label, True, 150)
+        ], (label, bubbles)
+    message = "2026-12-04 开会"
+    bubbles = parse_bubbles([(friend_box, message, 0.99)], img1, lay1)
+    assert [b["text"] for b in bubbles] == [message], bubbles
 
     # 2. 深色主题 + 200% DPI 2032x1378（突破旧版 input_h=220 硬上限 & 耗时测试）
     img2 = build_synthetic_wechat_ui(2032, 1378, sidebar_w=114, chat_start_x=490, header_h=126, input_h=330, dark=True)
@@ -248,7 +279,128 @@ def run_all_tests():
     assert len(ocr_calls) == 8, f"窗口尺寸改变应触发 3 轨刷新，实际新增={len(ocr_calls) - 5}"
     print("[PASS] 6. 三轨像素哈希缓存（静态红点 0 OCR / 单侧增量 1 OCR / 改尺寸全失效）校验通过")
 
-    print("\n✅ 全部 ROI 裁切与视觉分割线校准测试 PASS，零缺陷！")
+    # 走真实扫描流程，只替换 OCR、模型和发送接口。
+    def row(x, y, text):
+        return ([(x, y), (x + 50, y), (x + 50, y + 20), (x, y + 20)], text, 0.99)
+
+    prompts = []
+    generate_reply = ns["generate_ai_reply"]
+    ns["generate_ai_reply"] = lambda name, text, images: prompts.append((name, text)) or "收到"
+    ns["send_reply_instant"] = lambda *args: True
+    ns["compute_wechat_layout"] = lambda *args: lay1
+    ns["extract_active_chat_title"] = lambda *args: "张三"
+    boxes = get_wechat_roi_boxes(lay1)
+    old = [row(515, 190, "以前的事"), row(790, 245, "16:00"), row(515, 305, "OK")]
+    two_ok = old + [row(515, 380, "OK")]
+
+    def scan(rows, unread, missing_row_name=False):
+        frame_holder["img"] = img1.copy()
+        draw = ImageDraw.Draw(frame_holder["img"])
+        draw.rectangle([180, 250, 188, 258], fill=(255, 60, 60))  # 其他会话一直有红点
+        if unread:
+            draw.rectangle([180, 170, 188, 178], fill=(255, 60, 60))
+        data = {boxes["header"]: [row(500, 30, "张三")],
+                boxes["sidebar"]: [row(200, 175, "张三"), row(200, 255, "公众号")],
+                boxes["chat"]: rows}
+        if missing_row_name:
+            data[boxes["sidebar"]] = [row(200, 255, "公众号")]
+            draw.rectangle([65, 150, 428, 240], fill=(20, 170, 110))
+            if unread:
+                draw.ellipse([128, 168, 140, 180], fill=(255, 60, 60))
+        ns["ocr_crop_roi"] = lambda img, box, max_w=None: data[box]
+        ns["reset_scan_caches"]()
+        ns["scan_and_reply_wechat"](10001)
+
+    def restart():
+        for key in ("LAST_PROCESSED_SIGNATURE", "STARTUP_HISTORY", "STARTUP_UNREAD"):
+            ns[key].clear()
+        prompts.clear()
+
+    restart()
+    scan(old, False)
+    scan(old, False)
+    assert not prompts, prompts
+    scan(two_ok, True)
+    scan(two_ok, False)
+    assert prompts == [("张三", "OK")], prompts
+    restart()
+    scan(two_ok, True)
+    assert prompts == [("张三", "OK，OK")], prompts
+    restart()
+    scan([old[0], old[2]], True)
+    assert prompts == [("张三", "以前的事，OK")], prompts
+    print("[PASS] 7. 启动历史、其他会话红点、重复 OK、时间分界及无时间场景")
+    restart()
+    scan(old, False, True)
+    assert not prompts, prompts
+    scan(two_ok, False, True)
+    assert prompts == [("张三", "OK")], prompts
+    restart()
+    scan(two_ok, True, True)
+    assert prompts == [("张三", "OK，OK")], prompts
+    print("[PASS] 8. 行名漏识别时定位当前红点，后续漏读红点时保留新增气泡")
+
+    # 保留真实生成函数，只模拟 API 响应和微信发送结果。
+    restart()
+    ns["API_CONVERSATION_HISTORY"].clear()
+    ns["generate_ai_reply"] = generate_reply
+    ns["kb_engine"] = None
+    ns["load_config"] = lambda: {"api_key": "test", "whitelist": ["张三"]}
+    response = Mock(status_code=200)
+    response.json.return_value = {"choices": [{"message": {"content": "收到"}}]}
+    ns["requests"] = Mock()
+    ns["requests"].post.return_value = response
+    ns["send_reply_instant"] = Mock(side_effect=[False, True])
+    scan(old, True)
+    assert ns["API_CONVERSATION_HISTORY"]["张三"] == [{"role": "user", "content": "OK"}]
+    sig = next(iter(ns["SEND_FAIL_RETRY"]))
+    ns["SEND_FAIL_RETRY"][sig] = (1, 0)
+    scan(old, True)
+    scan(old, True)
+    assert ns["requests"].post.call_count == 1
+    assert ns["API_CONVERSATION_HISTORY"]["张三"] == [
+        {"role": "user", "content": "OK"}, {"role": "assistant", "content": "收到"}
+    ]
+    ns["send_reply_instant"] = Mock(return_value=None)
+    scan(two_ok, True)
+    scan(two_ok, True)
+    assert ns["send_reply_instant"].call_count == 1
+    assert len(ns["API_CONVERSATION_HISTORY"]["张三"]) == 3
+    assert ns["API_CONVERSATION_HISTORY"]["张三"][-1]["role"] == "user"
+    print("[PASS] 9. 收到即记录，重试不重复写入，未确认发送的回复不进入历史")
+
+    import media_vision
+    picture = media_vision.encode_pil_to_data_url(Image.new("RGB", (16, 16), "red"))[0]
+    media = Mock(wraps=media_vision)
+    media.VOICE_FAIL_HINTS = ()
+    media.detect_pending_image_bubbles.return_value = [
+        {"data_url": picture, "img_hash": "photo", "first_y": 305}
+    ]
+    media.filter_text_bubbles_overlapping_images.side_effect = lambda bubbles, images: bubbles
+    ns["mv_engine"] = media
+    ns["send_reply_instant"] = Mock(return_value=True)
+    scan([], False)
+    media.detect_pending_image_bubbles.return_value = []
+    for i in range(6):
+        scan([row(515, 305, f"追问{i}")], False)
+    messages = ns["requests"].post.call_args.kwargs["json"]["messages"]
+    history = ns["API_CONVERSATION_HISTORY"]["张三"]
+    assert messages[1:] == history[:-1] and len(messages) > 10
+    assert {"role": "user", "content": [{"type": "image_url", "image_url": {"url": picture}}]} in messages
+
+    # 历史图片被接口拒绝时，用纯文字重试；原始图片仍在历史里。
+    ns["requests"].post.side_effect = [Mock(status_code=422, text="unsupported image"), response]
+    scan([row(515, 305, "再问一次")], False)
+    fallback = ns["requests"].post.call_args.kwargs["json"]["messages"]
+    assert all(isinstance(m["content"], str) for m in fallback)
+    assert any(isinstance(m["content"], list) for m in history)
+    ns["requests"].post.side_effect = None
+    ns["API_CONVERSATION_HISTORY"]["李四"] = [{"role": "user", "content": "你好"}]
+    generate_reply("李四", "你好")
+    assert ns["requests"].post.call_args.kwargs["json"]["messages"][1:] == [
+        {"role": "user", "content": "你好"}
+    ]
+    print("[PASS] 10. 验证长历史不截断、联系人历史不串、大模型拒图降级不丢图")
 
 
 if __name__ == "__main__":

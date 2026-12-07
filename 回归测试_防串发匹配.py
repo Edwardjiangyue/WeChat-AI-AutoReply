@@ -80,6 +80,21 @@ for raw, expect in [(None, []), (["a", 5, None, "b"], ["a", "b"])]:
     wl = [w for w in (raw or []) if isinstance(w, str)]
     check(f"whitelist={raw!r}", wl, expect)
 
+print("=== 7. 单字联系人：普通模式、侧栏红点和发送前核验 ===")
+normal_ns = {"blacklist": ["微信支付"], "re": re, "is_group_chat_name": is_group_chat_name}
+normal = extract(BOT, {"is_valid_non_whitelist_target"}, normal_ns)["is_valid_non_whitelist_target"]
+check("普通模式允许妈", normal("妈"), True)
+for noise in ["1", "!", " ", "微信支付", "家庭群聊"]:
+    check(f"普通模式排除 {noise!r}", normal(noise), False)
+normal_ns["blacklist"].append("妈")
+check("单字联系人仍遵守黑名单", normal("妈"), False)
+for row in ["妈", "1妈", "12妈"]:
+    check(f"侧栏识别 {row!r}", is_name_matched_strict(row, ["妈妈", "妈"], sidebar=True), (True, "妈"))
+check("发送前顶栏精确匹配", is_name_matched_strict("妈", ["妈"]), (True, "妈"))
+for title in ["妈妈", "张妈", "1妈", "妈 (25)", "妈！"]:
+    check(f"不向 {title!r} 发送", is_name_matched_strict(title, ["妈"]), (False, ""))
+check("单字不能当作长名字的截断", is_name_matched_strict("妈", ["妈妈"]), (False, ""))
+
 print()
 if fails:
     print(f"❌ 回归失败 {len(fails)} 项: {fails}")

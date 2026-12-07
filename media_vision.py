@@ -544,6 +544,10 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
         patch_b = np.array(img_before)[max(0, cy + 12):min(H, cy + 110), max(0, cx - 40):min(W, cx + 280)]
         before_hash = hashlib.md5(patch_b.tobytes()).hexdigest()
 
+    if before_hash is None:
+        _log(f"⚠️ [语音转文字跳过] {dur}\" 语音点击前抓图失败，无法比对渲染结果，本轮不点菜单直接放弃。")
+        return False
+
     # 1. 发送局部右键
     _post_right_click(hwnd, cx, cy)
     time.sleep(0.30)
@@ -596,4 +600,5 @@ def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=N
                 time.sleep(0.25)  # 等待文字完全渲染沉降
                 _log("✅ [语音转文字完成] 检测到转写文本已渲染，准备交由 OCR 与 AI 处理。")
                 return True
-    return True
+    _log(f"⚠️ [语音转文字超时] {dur}\" 语音在 2.5s 内未检测到转写框渲染，本轮放弃（不再伪装成功）。")
+    return False

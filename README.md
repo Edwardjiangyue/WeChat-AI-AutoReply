@@ -1,155 +1,37 @@
-<div align="center">
+# 微信 AI 自动回复
 
-# 🤖 WeChat-AI-AutoReply
-### 微信 AI 自动回复 (Zero-Mouse & Off-Screen Edition)
+在 Windows 电脑上登录微信，选好要回复的好友，程序就会把新消息交给你配置的模型，并通过你的微信账号发出回复。你可以为不同好友设置不同的回复语气。
 
-**基于视觉感知与 Win32 无痕挂载的 PC 微信 AI 自动回复**  
-*100% 物理鼠标 0 移动 · 虚拟离屏隐形挂载 · 毫秒级视觉双轨感知 · 白名单硬核物理防火墙*
+## 第一次运行
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Version-v1.2.1-brightgreen?style=flat-square" alt="Version">
-  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%7C%2011-0078D6?logo=windows&style=flat-square" alt="Platform">
-  <img src="https://img.shields.io/badge/WeChat-3.x%20%7C%204.x%20Qt-07C160?logo=wechat&style=flat-square" alt="WeChat">
-  <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&style=flat-square" alt="Python">
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License">
-  </a>
-</p>
+准备好 Windows 版微信（3.X版本以上）、Git 和 Python（3.10+），以及一个兼容 OpenAI 接口的模型服务和 API Key。在 PowerShell 中运行：
 
-</div>
-
----
-
-## 🌟 核心技术与产品亮点
-
-- **🖱️ 100% 物理鼠标 0 移动**  
-  摒弃传统自动化工具（PyAutoGUI、按键精灵）抢夺光标的落后方式，采用纯底层的 Win32 消息句柄投递（PostMessage / SendMessage）。在后台极速切入、粘贴、发送消息，**您的鼠标指针完全不移动、键盘打字不被打断**！
-
-- **👻 虚拟离屏隐形挂载（Off-Screen Mode）**  
-  微信窗口可一键收纳进 Windows 虚拟离屏空间（坐标负向离屏区域），桌面 0 弹窗、无视觉干扰。即便微信被完全遮挡或离屏隐身，DWM / PrintWindow 依然能高保真捕捉画面并静默秒回。
-
-- **👁️ 毫秒级双轨视觉感知**  
-  - **视觉分割线自动校准**：纯 NumPy 连续边缘投影（2032×1378 仅 ~10ms）自动校准侧边栏、会话列表、顶栏与输入框边界，兼容浅/深色主题、手动拖拽分隔条、超宽最大化窗口与 200% 高 DPI 缩放，异常时平滑回退比例公式。
-  - **局部 ROI 精准裁剪 OCR + 三轨像素哈希缓存**：将扫描拆分为 Header / Sidebar / Chat 三轨独立哈希缓存与原分辨率 ROI 裁切（自动回投整窗坐标），单侧变动仅重跑对应 1 轨，静态非白名单红点彻底做到 0 次多余 OCR；发送前采用两阶段懒裁剪核验（正常命中仅跑 `< 4%` 顶栏 ROI）。
-  - **RapidOCR 本地高频引擎**：纯本地 ONNX Runtime 毫秒级文字切片识别，新消息极速捕获，支持连发聚合应答。
-
-- **🛡️ 白名单物理级硬核防火墙**  
-  - 严格仅对**白名单内的指定好友**触发回复；
-  - 物理级阻断任何微信群聊、服务号、订阅号、陌生人私聊；
-  - 配备发送前双重二次校验与重定向熔断机制，杜绝任何串发事故。
-
-- **🎭 千人千面个性化人设（Personas）**  
-  支持针对不同好友定制专属语气模型：死党互怼、商务伙伴礼貌回应、老友温馨问候等，无缝贴合主人本人口吻。
-
-- **📚 本地个人知识库（Lightweight RAG）**  
-  支持在控制中心一键上传 `.txt` / `.md` / `.docx` / `.csv` / `.pdf` 文档或直接新建文本笔记。内置**双模式自适应检索**（小文档自动全量直通，大文档本地毫秒级 BM25 智能召回），上传即热生效，零额外向量 API 费用且严格保留真人日常口吻。
-
-- **🖼️ 多模态识图与语音自动转文字**  
-  支持自动识别聊天流中好友发来的照片与表情包，免弹窗原画裁剪直传多模态视觉模型（如 `mimo-v2.6-flash` / `gpt-4o` / `qwen-vl`）；同时可选开启好友语音自动触发微信原生「转文字」（OCR 严格定位防误点）并无缝回复。
-
-- **🌐 主流大模型无缝兼容**  
-  原生支持 OpenAI 标准协议，可接入 **DeepSeek (V3/R1)**、**MiniMax**、**Qwen (通义千问)**、**Moonshot (Kimi)**、**智谱 GLM**、**ChatGPT (GPT-4o)** 等主流 API。
-
----
-
-## 📊 架构机制对比
-
-| 对比维度 | 传统 Hook / 内存注入 | 传统按键精灵 / 坐标点击 | 🤖 本项目 (视觉离屏+消息调度) |
-| :--- | :--- | :--- | :--- |
-| **安全性** | ❌ 易被特征风控/封号 | ⚠️ 易点击漂移 | ✅ **100% 外部感知无注入，零封号风险** |
-| **鼠标干扰** | ✅ 不影响鼠标 | ❌ **严重抢夺光标，无法正常工作** | ✅ **100% 物理鼠标 0 移动，零干扰** |
-| **窗口状态** | 必须在前台或特定状态 | ❌ 窗口必须顶层置顶 | ✅ **离屏挂载/后台静默/被覆盖均可秒回** |
-| **防串发机制** | 依赖内存协议解析 | ❌ 极易错位串发 | ✅ **OCR + 句柄 + 白名单三重物理熔断** |
-| **版本适应性** | 每次微信更新必须重写基址 | 依赖固定分辨率 | ✅ **完美通配微信 3.x / 4.x Qt 架构** |
-
----
-
-## 🚀 极简上手指南 (Quick Start)
-
-### 源码运行与开发部署 (Run from Source)
-
-#### 1. 克隆仓库
-```bash
-git clone https://github.com/Luofeng-Cloud/WeChat-AI-AutoReply.git
+```powershell
+git clone https://github.com/Edwardjiangyue/WeChat-AI-AutoReply.git
 cd WeChat-AI-AutoReply
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe wechat_bot_gui_dev.py
 ```
 
-#### 2. 安装依赖
-```bash
-pip install -r requirements.txt
-```
+以后从项目目录运行最后一行，就能再次打开控制界面。
 
-#### 3. 配置文件准备
-复制配置模板文件：
-```bash
-copy wechat_config.example.json wechat_config_dev.json
-```
-在 `wechat_config_dev.json` 中配置您的 `api_key`、`api_base` 以及好友白名单 `whitelist`。
+1. 登陆微信，并且开一个聊天窗口，可以最小化到底层任务栏，但不能叉掉。
+2. 运行 wechat_bot_gui_dev.py 后，在控制界面的「AI 引擎设置」里，填入服务商提供的 API 地址、API Key 和模型 ID（原生支持 OpenAI 标准协议，可接入 DeepSeek (V3/R1)、MiniMax、Qwen (通义千问)、Moonshot (Kimi)、智谱 GLM、ChatGPT (GPT-4o) 等主流 API，**不支持的模型 API 会导致进程启动失败**）
+3. 打开「白名单与防扰」，勾选「开启白名单模式」，添加一位用于测试的好友。名字按微信聊天窗口显示的备注名填写。关闭白名单会自动回复所有好友，但不会回复群聊。
+4. 点「隐藏微信至离屏」，让微信聊天窗口不占用当前屏幕。
+5. 点「启动 AI 自动回复」，让这位好友发一条消息。界面底部的日志可以看到程序识别了谁、准备回复什么。
+6. 要暂停，点「停止守护」。要恢复的话再次点「启动 AI 自动回复」。
+7. 要退出程序，记得先点「召唤微信回桌面」，否则微信聊天窗口会打不开，如果真遇到这种情况退出微信重新登录就好。
 
-#### 4. 运行可视化控制中心
-```bash
-python wechat_bot_gui_dev.py
-```
-或直接无界面静默守护运行核心：
-```bash
-python wechat_ai_bot_dev.py
-```
+## 回复内容
 
----
+**文字和上下文。** 程序**启动后的所有新对话**都会被记录在内存中，在回复联系人 A 时，程序会把 A 的上下文（包括图片）打包发给大模型，大模型结合上下文生成回复。重启程序后台会清空这段历史。参与回复的聊天内容会发送到你配置的模型服务。程序在每次回复消息成功后会进入5—20秒的睡眠期，以此模拟真人聊天的节奏。
 
-## ⚙️ 核心配置说明 (`wechat_config.json`)
+**表情包、图片和语音。** 在「AI 引擎设置」里可以分别开启。表情包通过截图获取，一般比较糊，可能会出现识别偏差（动图只能截到一个随机帧）。图片通过截图获取，一般是原图，但过长或过宽的截图可能只会截到一部分，**识图需要支持图片输入的模型**。语音通过微信自带的「转文字」功能读取。
 
-```json
-{
-    "ai_engine": "openai_api",
-    "openai_api": {
-        "api_key": "sk-your-key-here",
-        "api_base": "https://api.xiaomimimo.com/v1",
-        "model": "mimo-v2.6-flash",
-        "temperature": 0.7
-    },
-    "whitelist_mode": true,
-    "whitelist": [
-        "好友微信备注名A",
-        "好友微信备注名B"
-    ],
-    "friend_personas": {
-        "好友微信备注名A": "死党互损模式：说话幽默接地气、互怼开玩笑，绝不客套拘谨",
-        "默认": "真人好友模式：语气随和、口语化、真诚得体"
-    },
-    "check_interval_seconds": 0.5
-}
-```
+**个人知识库。** 在「个人知识库」里可以导入 TXT、Markdown、Word、CSV 和 PDF 文件，也可以直接写笔记。比如把活动安排导进去，好友问“几点集合、在哪儿见”时，模型就能参考安排表回答。资料较少时，程序会把已启用的资料全文发给模型；资料较多时，只发送与问题相关的片段。**当前知识库只提取文档里的文字，不会识别内嵌图片**。
 
----
+## 项目来源
 
-## 📁 仓库结构
-
-```text
-WeChat-AI-AutoReply/
-├── wechat_ai_bot_dev.py          # 后台常驻感知与调度核心 (OCR+Win32消息路由+离屏抓图)
-├── wechat_bot_gui_dev.py         # 现代化控制中心 GUI (Tkinter + 实时日志 + 知识库管理 + 沙盒测试)
-├── knowledge_base.py             # 轻量级本地个人知识库引擎 (多格式解析 + 直通/BM25 双模式检索)
-├── media_vision.py               # 多模态视觉裁图与微信语音安全「转文字」感知模块
-├── kill_wechat_bot_dev.py        # 安全进程清理终结脚本 (精准定向关闭守护)
-├── wechat_config.example.json    # 工业级通用脱敏配置文件模板
-├── .env.example                  # 环境变量配置模板
-├── requirements.txt              # Python 依赖清单
-├── .gitignore                    # 工业级排除规则 (严防私密配置、知识库与日志外泄)
-├── LICENSE                       # Apache-2.0 开源许可证
-└── README.md                     # 项目说明文档
-```
-
----
-
-## ⚠️ 免责声明 (Disclaimer)
-
-1. 本项目仅供技术交流与计算机视觉/自动化技术学习研究使用；
-2. 本项目不涉及任何反编译、DLL 注入或针对微信协议的破解篡改，全流程遵循 Windows 标准窗口消息与辅助感知交互规范；
-3. 请合理配置并使用自动化助手，使用者须自行承担使用过程中的相关法律与合规责任。
-
----
-
-## 📄 开源许可证 (License)
-
-本项目基于 [Apache License 2.0](LICENSE) 许可协议开源。
+本项目由 Edwardjiangyue 基于 Luofeng-Cloud 的 v1.2.1 继续维护，在原作的基础上做了大量修复和优化，感谢原作者提供微信窗口识别、自动回复与知识库的初始实现。本项目采用 Apache License 2.0。[原项目](https://github.com/Luofeng-Cloud/WeChat-AI-AutoReply) · [许可证](LICENSE)

@@ -50,6 +50,7 @@ knowledge_base/
 !.env.example
 
 # IDE & OS files
+.dumate/
 .vscode/
 .idea/
 *.swp

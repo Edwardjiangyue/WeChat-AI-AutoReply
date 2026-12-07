@@ -23,7 +23,6 @@
         "订阅号消息"
     ],
     "reply_delay_seconds": 0.0,
-    "check_interval_seconds": 0.5,
     "auto_focus_wechat": false,
     "ignored_keywords": [
         "按住鼠标",

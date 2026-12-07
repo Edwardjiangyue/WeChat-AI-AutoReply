@@ -15,16 +15,27 @@ PID_FILE = os.path.join(BASE_DIR, "wechat_bot_dev.pid")
 
 def is_target_bot_process(proc):
     try:
-        cmdline = proc.cmdline() or []
-        cmd_str = " ".join(str(c) for c in cmdline).lower()
+# 只能比对文件名与参数，不能拿含路径的整条命令行匹配：
+        # 项目目录名本身就是「微信AI自动回复」，会与 GUI 豁免关键词撞车。
         name = (proc.name() or '').lower()
+        cmdline = proc.cmdline() or []
+        tokens = []
+        for c in cmdline:
+            s = str(c).strip().strip('"').strip()
+            if not s:
+                continue
+            if "\\" in s or "/" in s:
+                s = os.path.basename(s.replace("\\", "/"))
+            tokens.append(s.lower())
+        sigs = [name] + tokens
+        cmd_str = " ".join(sigs)
 
         # 1. 严格排除所有形态的 GUI 控制中心 (GUI 绝对豁免，优先判定)
         gui_keywords = [
             "gui", "控制中心", "wechat_bot_gui",
             "微信ai自动回复", "微信ai回复(开发版)", "微信ai回复（开发版）", "微信ai回复-开发版"
         ]
-        if any(k in name or k in cmd_str for k in gui_keywords):
+        if any(k in sig for k in gui_keywords for sig in sigs):
             return False
 
         # 2. 严格排除稳定版与其它无关进程
@@ -32,9 +43,9 @@ def is_target_bot_process(proc):
             return False
 
         # 3. 精准命中开发版后台守护核心 (源码模式与打包模式)
-        if "wechat_ai_bot_dev" in name or "wechat_ai_bot_dev.py" in cmd_str:
+        if "wechat_ai_bot_dev" in cmd_str:
             return True
-        if "wechat_ai_bot" in name and "微信ai回复_开发版" in cmd_str:
+        if "wechat_ai_bot" in cmd_str and "微信ai回复_开发版" in cmd_str:
             return True
     except Exception:
         pass
