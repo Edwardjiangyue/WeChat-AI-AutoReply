@@ -39,20 +39,68 @@ def compute_image_perceptual_hash(pil_img):
     return hashlib.md5(quant).hexdigest()[:12]
 
 
-def encode_pil_to_data_url(pil_img, max_side=768, quality=85):
+def encode_pil_to_data_url(pil_img, max_side=768, quality=85, *, lossless=False):
     """将 PIL 图像等比缩放并压缩为标准 data:image/jpeg;base64,... 字符串"""
     if pil_img is None:
         return "", ""
     img = pil_img.convert("RGB")
     w, h = img.size
-    if max(w, h) > max_side:
+    if max_side is not None and max(w, h) > max_side:
         ratio = max_side / float(max(w, h))
         img = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    if lossless:
+        img.save(buf, format="PNG")
+    else:
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     img_hash = compute_image_perceptual_hash(pil_img)
-    return f"data:image/jpeg;base64,{b64}", img_hash
+    mime = "png" if lossless else "jpeg"
+    return f"data:image/{mime};base64,{b64}", img_hash
+
+
+def build_typed_message_content(bubbles):
+    """按气泡顺序排列类型、文字和图片，供本轮请求及历史记录共用。"""
+    unread_positions = [index for index, bubble in enumerate(bubbles, 1) if bubble.get("ocr_unread")]
+    parts = []
+    if unread_positions:
+        positions = "、".join(str(index) for index in unread_positions)
+        parts.append({
+            "type": "text",
+            "text": (f"[本轮接收记录] 共检测到 {len(bubbles)} 条新消息，"
+                     f"第 {positions} 条文字未能读出。回答消息数量或内容时以这条记录为准，"
+                     "不要猜测未读出的内容。"),
+        })
+    for index, bubble in enumerate(bubbles, 1):
+        if bubble.get("ocr_unread"):
+            continue
+        text = f"[{bubble['kind']}]"
+        if unread_positions:
+            text = f"第 {index} 条 {text}"
+        if bubble.get("text"):
+            text += f" {bubble['text']}"
+        parts.append({"type": "text", "text": text})
+        if bubble.get("data_url"):
+            parts.append({"type": "image_url", "image_url": {"url": bubble["data_url"]}})
+    if any(part["type"] == "image_url" for part in parts):
+        return parts
+    return "\n".join(part["text"] for part in parts)
+
+
+def summarize_message_types(bubbles):
+    """按接收顺序显示每个气泡及其文字内容。"""
+    descriptions = []
+    for bubble in bubbles:
+        kind = bubble.get("kind", "文字")
+        label = kind
+        if kind in ("未知消息类型", "表情包") and bubble.get("data_url"):
+            label += "截图"
+        description = f"{label} 1 条"
+        if kind in ("文字", "语音") and bubble.get("text"):
+            text = " ".join(bubble["text"].splitlines())
+            description += f"：{text}"
+        descriptions.append(description)
+    return "、".join(descriptions)
 
 
 def encode_image_file_to_data_url(file_path, max_side=768, quality=85):
@@ -438,7 +486,7 @@ def _post_left_click(hwnd, client_x, client_y):
     user32.PostMessageW(hwnd, 0x0202, 0x0000, lParam)
 
 
-def _find_wechat_popup_menus(main_hwnd):
+def _wechat_windows(main_hwnd, *, menus=True):
     """枚举与微信主窗口同 PID 的可见右键悬浮菜单窗口"""
     main_pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(main_hwnd, ctypes.byref(main_pid))
@@ -460,7 +508,8 @@ def _find_wechat_popup_menus(main_hwnd):
         w = rect.right - rect.left
         h_px = rect.bottom - rect.top
         # 微信右键菜单典型尺寸：宽 70~320px，高 50~560px
-        if 70 <= w <= 340 and 50 <= h_px <= 560:
+        in_size_range = (70 <= w <= 680 and 50 <= h_px <= 1100) if menus else (w >= 300 and h_px >= 250)
+        if in_size_range:
             cls_buf = ctypes.create_unicode_buffer(256)
             user32.GetClassNameW(h, cls_buf, 256)
             menus.append((h, rect, w, h_px, cls_buf.value))
@@ -471,7 +520,11 @@ def _find_wechat_popup_menus(main_hwnd):
     return menus
 
 
-def _grab_small_window(hwnd, w, h, rect):
+def _find_wechat_popup_menus(main_hwnd):
+    return _wechat_windows(main_hwnd)
+
+
+def _grab_small_window(hwnd, w, h, rect, *, screen_fallback=True):
     """优先 PrintWindow 离屏抓取右键菜单，黑屏且在屏幕内时自动回退 ImageGrab"""
     hwnd_dc = mfc_dc = save_bmp = None
     img = None
@@ -512,12 +565,287 @@ def _grab_small_window(hwnd, w, h, rect):
 
     if img is not None and np.array(img).max() > 10:
         return img
-    if rect.left >= -50 and rect.top >= -50:
+    if screen_fallback and rect.left >= -50 and rect.top >= -50:
         try:
             return ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom)).convert("RGB")
         except Exception:
             pass
     return None
+
+
+def find_avatar_bubbles(frame, layout):
+    """用头像所在的窄列找消息顶部，再测量右侧气泡的可见范围。"""
+    pixels = np.asarray(frame, dtype=np.int16)
+    height, width = pixels.shape[:2]
+    left = layout["chat_start_x"]
+    top = max(0, layout["header_h"] + 2)
+    bottom = height - int(layout["input_h"] * 0.70)
+    gutter_right = min(left + 155, width)
+    region = pixels[top:bottom, left + 8:gutter_right]
+    if not region.size:
+        return []
+    background = np.median(pixels[top:bottom:4, left + 6:width - 12:4], axis=(0, 1))
+    foreground = np.max(np.abs(pixels - background), axis=2)
+    step = 3
+    rows, cols = len(region) // step, region.shape[1] // step
+    gutter = foreground[top:top + rows * step, left + 8:left + 8 + cols * step]
+    grid = (gutter > 13).reshape(rows, step, cols, step).mean(axis=(1, 3)) > 0.28
+    anchors = []
+    for x1, y1, x2, y2 in _find_connected_boxes(grid, cell_size=step):
+        avatar_w, avatar_h = x2 - x1, y2 - y1
+        if x1 > 64 or not (20 <= avatar_w <= 108 and 20 <= avatar_h <= 108):
+            continue
+        if not 0.74 <= avatar_w / avatar_h <= 1.35 or x2 >= cols * step:
+            continue
+        anchors.append((top + y1, left + 8 + x2, avatar_h))
+    anchors.sort()
+    bubbles = []
+    for index, (y, avatar_right, avatar_size) in enumerate(anchors):
+        limit = anchors[index + 1][0] if index + 1 < len(anchors) else bottom
+        x_min = avatar_right + max(4, avatar_size // 10)
+        x_max = min(width - 12, left + int((width - left) * 0.88))
+        if x_min >= x_max:
+            continue
+        mask = foreground[y:limit, x_min:x_max] > 4
+        active_rows = np.flatnonzero(mask[:, :max(12, avatar_size)].sum(axis=1) >= 4)
+        if not active_rows.size or active_rows[0] > avatar_size * 0.45:
+            continue
+        gaps = np.flatnonzero(np.diff(active_rows) > max(4, avatar_size // 8))
+        start = int(active_rows[0])
+        end = int(active_rows[gaps[0]] if gaps.size else active_rows[-1]) + 1
+        cols_with_content = np.flatnonzero(mask[start:end].sum(axis=0) >= min(4, end - start))
+        if end - start < 12 or not cols_with_content.size:
+            continue
+        x1 = x_min + int(cols_with_content[0])
+        x2 = x_min + int(cols_with_content[-1]) + 1
+        bubbles.append(((x1, y + start, x2, y + end), limit, avatar_size))
+    return bubbles
+
+
+def classify_message_menu(labels):
+    labels = {re.sub(r"[\s.…]+", "", label) for label in labels}
+    matches = [
+        name for name, options in (
+            ("语音", {"语音转文字", "转文字", "收起文字"}),
+            ("图片", {"另存为", "用窗口打开", "打开方式"}),
+            ("表情包", {"添加到表情"}),
+            ("文字", {"放大阅读", "翻译"}),
+        ) if labels & options
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    common = labels & {"转发", "收藏", "多选", "提醒", "引用", "删除"}
+    if not matches and "复制" not in labels and (len(common) >= 4 or
+                                               ("多选" in common and len(common) >= 2)):
+        return "未知消息类型"
+    return None
+
+
+def _close_message_menu(hwnd):
+    user32.PostMessageW(hwnd, 0x0100, 0x1B, 0)
+    user32.PostMessageW(hwnd, 0x0101, 0x1B, 0)
+
+
+def _inspect_message_menu(hwnd, point, ocr_engine):
+    existing = {menu[0] for menu in _find_wechat_popup_menus(hwnd)}
+    _post_right_click(hwnd, *point)
+    deadline = time.monotonic() + 0.7
+    while time.monotonic() < deadline:
+        time.sleep(0.08)
+        for menu in _find_wechat_popup_menus(hwnd):
+            if menu[0] in existing:
+                continue
+            menu_hwnd, rect, width, height, _ = menu
+            image = _grab_small_window(menu_hwnd, width, height, rect, screen_fallback=False)
+            if image is not None:
+                try:
+                    rows, _ = ocr_engine(image)
+                    kind = classify_message_menu([text for _, text, _ in (rows or [])])
+                    if kind:
+                        return kind, menu[0], rows
+                except Exception:
+                    _close_message_menu(menu[0])
+                    raise
+                _close_message_menu(menu[0])
+                return None, None, []
+            _close_message_menu(menu_hwnd)
+    _close_message_menu(hwnd)
+    return None, None, []
+
+
+def crop_preview_body(frame):
+    """裁去预览工具栏和横向留白，保留预览图的原有像素。"""
+    width, height = frame.size
+    pixels = np.asarray(frame, dtype=np.int16)
+    start = max(24, round(height * 0.05))
+    edge = np.median(np.abs(np.diff(pixels[:start * 2, :, :], axis=0)), axis=(1, 2))
+    band = edge[max(20, start // 2):start * 2]
+    if band.size and band.max() >= 5:
+        start = max(20, start // 2) + int(band.argmax()) + 1
+    body = pixels[start:]
+    background = np.median(np.concatenate((body[:, 4:12], body[:, -12:-4]), axis=1), axis=(0, 1))
+    content = np.max(np.abs(body - background), axis=2) > 8
+    active_cols = np.flatnonzero(content.mean(axis=0) > 0.025)
+    if not active_cols.size:
+        return None
+    left = int(active_cols[0])
+    right = int(active_cols[-1]) + 1
+    # 只去掉近似对称的侧边留白，避免把图片自身的单侧浅色内容剪掉。
+    if min(left, width - right) < 12 or abs(left - (width - right)) > width * 0.045:
+        left, right = 0, width
+    active_rows = np.flatnonzero(content[:, left:right].mean(axis=1) > 0.025)
+    if not active_rows.size:
+        return None
+    return frame.crop((left, start, right, start + int(active_rows[-1]) + 1))
+
+
+def _capture_picture_preview(hwnd, point, thumbnail):
+    existing = {item[0] for item in _wechat_windows(hwnd, menus=False)}
+    _post_left_click(hwnd, *point)
+    deadline = time.monotonic() + 3.0
+    preview = None
+    previous = None
+    thumbnail_pixels = np.asarray(thumbnail.resize((24, 24), Image.Resampling.BILINEAR), dtype=np.int16)
+    try:
+        while time.monotonic() < deadline:
+            time.sleep(0.2)
+            candidates = [item for item in _wechat_windows(hwnd, menus=False) if item[0] not in existing]
+            if len(candidates) != 1:
+                continue
+            candidate, rect, width, height, _ = candidates[0]
+            preview = candidate
+            frame = _grab_small_window(candidate, width, height, rect, screen_fallback=False)
+            body = crop_preview_body(frame) if frame is not None else None
+            if body is None or min(body.size) < 40:
+                continue
+            preview_pixels = np.asarray(body.resize((24, 24), Image.Resampling.BILINEAR), dtype=np.int16)
+            if np.mean(np.abs(preview_pixels - thumbnail_pixels)) > 42:
+                continue
+            signature = (preview, body.size, hashlib.sha256(body.tobytes()).digest())
+            if signature == previous:
+                return body
+            previous = signature
+    finally:
+        if preview is not None:
+            user32.PostMessageW(preview, 0x0010, 0, 0)  # WM_CLOSE
+    return None
+
+
+def _looks_like_short_text(crop, avatar_size):
+    """仅在菜单读不到时，用短气泡的纯色底与深色字迹确认文字候选。"""
+    if not (avatar_size * 0.74 <= crop.height <= avatar_size * 1.18
+            and avatar_size * 0.40 <= crop.width <= avatar_size * 4.5):
+        return False
+    margin = max(3, avatar_size // 7)
+    pixels = np.asarray(crop, dtype=np.int16)[margin:-margin, margin:-margin]
+    background = np.median(pixels, axis=(0, 1))
+    if np.ptp(background) > 9:
+        return False
+    uniform = np.max(np.abs(pixels - background), axis=2) <= 4
+    ink = pixels.mean(axis=2) < background.mean() - 28
+    return uniform.mean() >= 0.78 and 0.006 <= ink.mean() <= 0.22
+
+
+def _read_bubble_text(crop, ocr_engine, ignored, *, single_line=False, line_separator="，"):
+    rows, _ = ocr_engine(crop)
+    if not rows and min(crop.size) < 110:
+        enlarged = crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)
+        padded = Image.new("RGB", (enlarged.width + 32, enlarged.height + 32), crop.getpixel((0, 0)))
+        padded.paste(enlarged, (16, 16))
+        rows, _ = ocr_engine(padded)
+    texts = [text.strip() for _, text, _ in (rows or []) if text.strip()]
+    if not texts and single_line:
+        gray = np.asarray(crop.convert("L"), dtype=np.int16)
+        ys, xs = np.where(gray < np.median(gray) - 28)
+        if xs.size:
+            # 单个标点可能过不了 OCR 的文字检测，直接识别已经定位的字迹。
+            glyph = crop.crop((max(0, int(xs.min()) - 8), max(0, int(ys.min()) - 8),
+                               min(crop.width, int(xs.max()) + 9), min(crop.height, int(ys.max()) + 9)))
+            recognized, _ = ocr_engine(glyph, use_det=False, use_cls=False)
+            texts = [text.strip() for text, confidence in (recognized or [])
+                     if confidence >= 0.8 and text.strip()]
+    return line_separator.join(text for text in texts if not any(word in text for word in ignored)), bool(texts)
+
+
+def _voice_transcript_area(frame, box, limit, avatar_size):
+    """用语音条和转写框之间的背景分隔线定位紧邻的转写文字。"""
+    x1, y1, _, _ = box
+    x = x1 + max(10, avatar_size // 3)
+    width = max(6, avatar_size // 5)
+    # 头像和气泡之间的间隙提供聊天背景色，避免依赖浅色主题。
+    background = np.median(np.asarray(frame.crop((x1 - 5, y1, x1 - 2, limit))), axis=(0, 1))
+    strip = np.asarray(frame.crop((x, y1, x + width, limit)), dtype=np.int16)
+    active = (np.max(np.abs(strip - background), axis=2) > 4).mean(axis=1) >= 0.5
+    edges = np.flatnonzero(np.diff(np.r_[False, active, False]))
+    runs = [(start, end) for start, end in zip(edges[::2], edges[1::2]) if end - start >= 8]
+    if len(runs) < 2:
+        return None
+    (start, end), (transcript_start, transcript_end) = runs[:2]
+    if start > avatar_size * 0.25 or not (avatar_size * 0.45 <= end <= avatar_size * 1.4):
+        return None
+    if transcript_start - end > avatar_size * 0.4:
+        return None
+    return frame.crop((x1, y1 + transcript_start, frame.width - 12, y1 + transcript_end))
+
+
+def read_avatar_messages(hwnd, frame, candidates, ocr_engine, to_client, *, images, voice, ignored):
+    """逐个读取气泡。只有等待刚触发的微信语音转写时才要求刷新整帧。"""
+    messages = []
+    for box, limit, avatar_size in candidates:
+        x1, y1, x2, y2 = box
+        y = y1 + min(y2 - y1 - 2, max(3, avatar_size // 2))
+        for fraction in (0.25, 0.60):
+            point = to_client(x1 + int(min(x2 - x1, avatar_size) * fraction), y)
+            kind, menu, menu_rows = _inspect_message_menu(hwnd, point, ocr_engine)
+            if kind:
+                break
+        crop = frame.crop(box)
+        short_text = _looks_like_short_text(crop, avatar_size)
+        if not kind:
+            kind = "文字" if short_text else "类型未确认"
+        bubble = {"kind": kind, "first_y": y1, "img_hash": compute_image_perceptual_hash(crop)}
+        if kind == "语音":
+            options = [(b, t) for b, t, _ in menu_rows if "转文字" in t]
+            if options and voice:
+                cx, cy = np.asarray(options[0][0]).mean(axis=0)
+                _post_left_click(menu, int(cx), int(cy))
+                return messages, True
+        if menu:
+            _close_message_menu(menu)
+
+        if kind in ("文字", "语音"):
+            if kind == "语音" and not voice:
+                continue
+            area = crop if kind == "文字" else _voice_transcript_area(frame, box, limit, avatar_size)
+            text, read = ("", False)
+            if area is not None and area.height > 0:
+                text, read = _read_bubble_text(
+                    area, ocr_engine, ignored, single_line=kind == "文字" and short_text,
+                    line_separator="" if kind == "语音" else "，",
+                )
+            if read and not text:
+                continue
+            if kind == "文字" and not text:
+                bubble["ocr_unread"] = True
+            else:
+                bubble["text"] = text or "语音转写未读出"
+            if kind == "语音" and not text and images:
+                bubble["data_url"], _ = encode_pil_to_data_url(crop)
+        elif images:
+            if kind == "图片":
+                deadline = time.monotonic() + 0.5
+                while user32.IsWindowVisible(menu) and time.monotonic() < deadline:
+                    time.sleep(0.04)
+                preview = None if user32.IsWindowVisible(menu) else _capture_picture_preview(hwnd, point, crop)
+                if preview is None:
+                    bubble["text"] = "预览读取失败，附聊天区缩略图"
+                    bubble["data_url"], _ = encode_pil_to_data_url(crop)
+                else:
+                    bubble["data_url"], _ = encode_pil_to_data_url(preview, max_side=None, lossless=True)
+            else:
+                bubble["data_url"], _ = encode_pil_to_data_url(crop)
+        messages.append(bubble)
+    return messages, False
 
 
 def trigger_voice_to_text_safe(hwnd, voice_bubble, ocr_engine, grab_fn, log_fn=None):

@@ -163,7 +163,6 @@ LAST_CLICKED_CANDIDATE_TIME = {}
 SEND_FAIL_RETRY = {}          # {签名: (失败次数, 最后失败时间)} 带退避，防同一消息高频重试
 PENDING_REPLY_CACHE = {}      # {好友: (签名, 已生成回复)} 发送失败时复用，避免重复调用大模型
 SEND_RETRY_GAP_SECONDS = 8.0  # 同一消息发送失败后的退避间隔（秒）
-VOICE_CONVERTED_CACHE = {}
 LAST_CHAT_HASH = None
 LAST_SIDEBAR_HASH = None
 LAST_HEADER_HASH = None
@@ -1231,7 +1230,7 @@ def clean_ai_reply(reply):
         reply = reply[1:-1].strip()
     return reply
 
-def generate_ai_reply(sender, message_content, images=None):
+def generate_ai_reply(sender, message_content, images=None, *, typed_content=None):
     cfg = load_config()
     now_time = time.strftime("%H:%M")
     
@@ -1299,7 +1298,9 @@ def generate_ai_reply(sender, message_content, images=None):
     messages.extend(history[:-1])
 
     has_images = bool(images and mv_engine is not None)
-    if has_images:
+    if typed_content is not None:
+        user_content = typed_content
+    elif has_images:
         user_content = mv_engine.build_multimodal_user_content(message_content, images)
     else:
         user_content = message_content
@@ -1327,7 +1328,12 @@ def generate_ai_reply(sender, message_content, images=None):
                         caption = " ".join(p["text"] for p in content if p["type"] == "text")
                         msg = {"role": msg["role"], "content": f"[图片] {caption}".strip()}
                     text_messages.append(msg)
-                text_messages.append({"role": "user", "content": message_content})
+                fallback_content = message_content
+                if typed_content is not None:
+                    fallback_content = typed_content if isinstance(typed_content, str) else "\n".join(
+                        part["text"] for part in typed_content if part["type"] == "text"
+                    )
+                text_messages.append({"role": "user", "content": fallback_content})
                 res2 = requests.post(url, headers=headers, json={**payload, "messages": text_messages}, timeout=12)
                 if res2.status_code == 200:
                     return clean_ai_reply(res2.json()["choices"][0]["message"]["content"])
@@ -1748,18 +1754,61 @@ def scan_and_reply_wechat(hwnd):
                           f"首次看到【{current_active_target}】，没有识别到该会话的红点，记录当前画面，后续只处理新增消息。", 60)
 
         def read_batch(rows, frame):
-            bubbles = parse_chat_bubbles_chromatic(
-                rows, frame, layout, ignored_keywords, skip_voice_duration=enable_voice_to_text
-            )
+            if mv_engine is not None:
+                candidates = mv_engine.find_avatar_bubbles(frame, layout)
+                center = (layout["chat_start_x"] + frame.width) / 2
+                right_rows = [row for row in rows if row[0][1][0] > center
+                              and not any(box[1] <= (row[0][0][1] + row[0][2][1]) / 2 < box[3]
+                                          for box, _, _ in candidates)]
+                outgoing = parse_chat_bubbles_chromatic(right_rows, frame, layout, ignored_keywords)
+                bottom = mv_engine._get_last_outgoing_bottom_y(outgoing, layout)
+                candidates = [candidate for candidate in candidates if candidate[0][1] >= bottom]
+                keys = [
+                    {"first_y": box[1], "img_hash": mv_engine.compute_image_perceptual_hash(frame.crop(box))}
+                    for box, _, _ in candidates
+                ]
+                last_reply = next((bubble["text"] for bubble in reversed(outgoing)
+                                   if not bubble["is_incoming"]), None)
+                full_sig = (current_active_target, last_reply, tuple(key["img_hash"] for key in keys))
+                cutoff = -1
+                if first_batch:
+                    time_rows = [row for row in rows if is_chat_time_label(row[1].strip(), row[0], center)
+                                 and not any(box[1] <= (row[0][0][1] + row[0][2][1]) / 2 < box[3]
+                                             for box, _, _ in candidates)]
+                    cutoff = startup_chat_cutoff(current_active_target, time_rows, keys, layout)
+                elif (previous := LAST_PROCESSED_SIGNATURE.get(current_active_target)) and previous[:2] == full_sig[:2]:
+                    old_keys = previous[2]
+                    if isinstance(old_keys, tuple):
+                        new_keys = full_sig[2]
+                        for overlap in range(min(len(old_keys), len(new_keys)), 0, -1):
+                            if old_keys[-overlap:] == new_keys[:overlap]:
+                                cutoff = keys[overlap - 1]["first_y"]
+                                break
+                selected = [(candidate, key) for candidate, key in zip(candidates, keys)
+                            if key["first_y"] > cutoff]
+                current_sig = (current_active_target, last_reply,
+                               tuple(key["img_hash"] for _, key in selected))
+                if not selected or current_sig == LAST_PROCESSED_SIGNATURE.get(current_active_target):
+                    return [], "", [], current_sig, full_sig, False
+                cached = PENDING_REPLY_CACHE.get(current_active_target)
+                if cached and cached[0] == current_sig:
+                    return [{"kind": "待发回复"}], "", [], current_sig, full_sig, False
+                messages, unresolved = mv_engine.read_avatar_messages(
+                    hwnd, frame, [candidate for candidate, _ in selected], ocr_engine,
+                    lambda x, y: to_client_point(hwnd, layout, x, y),
+                    images=enable_image_vision, voice=enable_voice_to_text,
+                    ignored=BUILTIN_IGNORED_KEYWORDS + [
+                        word for word in (ignored_keywords or []) if isinstance(word, str) and word.strip()
+                    ],
+                )
+                text = "，".join(message["text"] for message in messages if message.get("text"))
+                images = [message for message in messages if message.get("data_url")]
+                return messages, text, images, current_sig, full_sig, unresolved
+
+            # 视觉模块不可用时，保留纯文字读取。
+            bubbles = parse_chat_bubbles_chromatic(rows, frame, layout, ignored_keywords)
             images = []
-            if mv_engine is not None and enable_image_vision:
-                try:
-                    images = mv_engine.detect_pending_image_bubbles(frame, layout, rows, bubbles)
-                except Exception as e:
-                    log(f"图片检测失败，继续处理文字：{e}")
             all_pending, _ = extract_pending_incoming_messages(bubbles)
-            if images:
-                all_pending = mv_engine.filter_text_bubbles_overlapping_images(all_pending, images)
             last_reply = next((b["text"] for b in reversed(bubbles) if not b["is_incoming"]), None)
 
             def signature(text, pictures):
@@ -1768,7 +1817,7 @@ def scan_and_reply_wechat(hwnd):
             full_text = "，".join(b["text"] for b in all_pending)
             full_sig = signature(full_text, images)
             if not first_batch:
-                return bubbles, all_pending, full_text, images, -1, full_sig, full_sig
+                return all_pending, full_text, images, full_sig, full_sig, False
             cutoff = startup_chat_cutoff(current_active_target, rows, images, layout)
             # 在合并多行文字前截断，避免把上一条历史消息带进回复。
             new_rows = [row for row in rows if (row[0][0][1] + row[0][2][1]) / 2 > cutoff]
@@ -1777,39 +1826,16 @@ def scan_and_reply_wechat(hwnd):
                     new_rows, frame, layout, ignored_keywords, skip_voice_duration=enable_voice_to_text
                 ) if new_rows else []
                 all_pending, _ = extract_pending_incoming_messages(scoped)
-            images = [im for im in images if im["first_y"] > cutoff]
-            if images:
-                all_pending = mv_engine.filter_text_bubbles_overlapping_images(all_pending, images)
             text = "，".join(b["text"] for b in all_pending)
-            return bubbles, all_pending, text, images, cutoff, signature(text, images), full_sig
+            return all_pending, text, images, signature(text, images), full_sig, False
 
-        chat_bubbles, pending_bubbles, combined_text, pending_images, cutoff, current_sig, full_sig = read_batch(res_chat, img_wechat)
+        pending_bubbles, combined_text, pending_images, current_sig, full_sig, unresolved = read_batch(res_chat, img_wechat)
+        if unresolved:
+            log_throttled(("message_read_retry", current_active_target),
+                          f"【{current_active_target}】有消息尚未读取成功，下轮重试。", 60)
+            return
 
-        # 🎙️ 步骤 A: 语音自动转文字（仅当开启且存在未转写的左侧语音气泡时安全触发）
-        if mv_engine is not None and enable_voice_to_text:
-            try:
-                now_v = time.time()
-                # 清理 5 分钟前的语音去重缓存
-                expired_keys = [k for k, ts in VOICE_CONVERTED_CACHE.items() if now_v - ts > 300]
-                for ek in expired_keys:
-                    VOICE_CONVERTED_CACHE.pop(ek, None)
-
-                pending_voices = mv_engine.detect_pending_voice_bubbles(res_chat, img_wechat, layout, chat_bubbles)
-                for vc in pending_voices:
-                    if vc["cy"] <= cutoff:
-                        continue
-                    v_key = (current_active_target, int(vc["cy"] // 25), vc["duration"])
-                    if v_key in VOICE_CONVERTED_CACHE:
-                        continue
-                    VOICE_CONVERTED_CACHE[v_key] = now_v
-                    ok_v = mv_engine.trigger_voice_to_text_safe(hwnd, vc, ocr_engine, grab_wechat_window, log)
-                    if ok_v:
-                        reset_scan_caches(chat_only=True)
-                        return
-            except Exception as e:
-                log(f"⚠️ [语音识别异常，已跳过] {e}")
-
-        has_pending_msg = bool((pending_bubbles and combined_text) or pending_images)
+        has_pending_msg = bool(pending_bubbles)
         if row_unread and not has_pending_msg:
             log_throttled(("empty_unread", current_active_target),
                           f"【{current_active_target}】有红点，但没有识别到可回复的新气泡。", 60)
@@ -1834,8 +1860,10 @@ def scan_and_reply_wechat(hwnd):
                         img_settled, _, _ = grab_wechat_window(hwnd)
                         if img_settled:
                             res_lat = ocr_crop_roi(img_settled, (crop_x1, crop_y1, crop_x2, crop_y2), max_w=None)
-                            _, pending_lat, combined_lat, imgs_lat, _, current_sig, full_sig = read_batch(res_lat, img_settled)
-                            if (pending_lat and combined_lat) or imgs_lat:
+                            pending_lat, combined_lat, imgs_lat, current_sig, full_sig, unresolved = read_batch(res_lat, img_settled)
+                            if unresolved:
+                                return
+                            if pending_lat:
                                 pending_bubbles = pending_lat
                                 combined_text = combined_lat
                                 pending_images = imgs_lat
@@ -1847,12 +1875,6 @@ def scan_and_reply_wechat(hwnd):
                             else:
                                 return
                         
-                if pending_images and combined_text:
-                    log(f"\n📩 [当前会话锁定·图文聚合] 收到好友【{current_active_target}】消息({len(pending_bubbles)}条文字 + {len(pending_images)}张图片): \"{combined_text}\"")
-                elif pending_images:
-                    log(f"\n🖼️ [当前会话锁定·图片识别] 收到好友【{current_active_target}】发来的 {len(pending_images)} 张图片/表情包")
-                else:
-                    log(f"\n📩 [当前会话锁定·连发聚合] 收到当前好友【{current_active_target}】新消息({len(pending_bubbles)}条): \"{combined_text}\"")
                 _cached = PENDING_REPLY_CACHE.get(current_active_target)
                 final_reply = None
                 if _cached and _cached[0] == current_sig:
@@ -1860,17 +1882,37 @@ def scan_and_reply_wechat(hwnd):
                     final_reply = _cached[1]
                     log(f"♻️ [复用待发回复] 好友【{current_active_target}】沿用上轮已生成的回复，本轮不再调用大模型")
                 else:
-                    content = combined_text
-                    picture_parts = [{"type": "image_url", "image_url": {"url": im["data_url"]}}
-                                     for im in pending_images if im.get("data_url")]
-                    if picture_parts:
-                        content = ([{"type": "text", "text": combined_text}] if combined_text else []) + picture_parts
+                    typed = mv_engine is not None
+                    count = len(pending_bubbles)
+                    if typed:
+                        summary = mv_engine.summarize_message_types(pending_bubbles)
+                    else:
+                        summary = "、".join(f"文字 1 条：{bubble['text']}" for bubble in pending_bubbles)
+                    log(f"\n📩 收到好友【{current_active_target}】{count} 条新消息（{summary}）")
+                    unread_count = sum(bool(bubble.get("ocr_unread")) for bubble in pending_bubbles)
+                    if unread_count:
+                        usable_count = count - unread_count
+                        action = f"只回复其余 {usable_count} 条有内容的消息" if usable_count else "本批不予回复"
+                        log(f"【{current_active_target}】{unread_count} 条文字经 OCR 未读出内容，可能是空格或单个符号，已跳过。{action}。")
+                        if not usable_count:
+                            LAST_PROCESSED_SIGNATURE[current_active_target] = full_sig
+                            STARTUP_HISTORY.pop(current_active_target, None)
+                            STARTUP_UNREAD.discard(current_active_target)
+                            return
+                    if any(bubble.get("kind") == "语音" and bubble.get("text") == "语音转写未读出"
+                           for bubble in pending_bubbles):
+                        log(f"【{current_active_target}】有语音的转写文字未读出。")
+                    content = mv_engine.build_typed_message_content(pending_bubbles) if typed else combined_text
                     history = API_CONVERSATION_HISTORY.setdefault(current_active_target, [])
                     history.append({"role": "user", "content": content})
                     prompt_text = combined_text
                     if mv_engine is not None and any(h in combined_text for h in mv_engine.VOICE_FAIL_HINTS):
                         prompt_text = "（好友发来一段语音但系统无法识别语音内容，请用主人自然口语礼貌告诉对方刚那条语音没听清、让打字说一下）"
-                    ai_reply = generate_ai_reply(current_active_target, prompt_text, images=pending_images)
+                    if typed:
+                        ai_reply = generate_ai_reply(current_active_target, prompt_text, images=pending_images,
+                                                     typed_content=content)
+                    else:
+                        ai_reply = generate_ai_reply(current_active_target, prompt_text, images=pending_images)
                     if ai_reply:
                         prefix = cfg.get("reply_prefix", "") if cfg.get("include_prefix", False) else ""
                         final_reply = f"{prefix}{ai_reply}"
@@ -1976,7 +2018,8 @@ def main_loop():
     except Exception:
         pass
         
-    log("微信自动回复已启动。每轮扫描结束后，随机等待 10～60 秒再检查新消息。")
+    scan_interval = (5, 20)
+    log(f"微信自动回复已启动。每轮扫描结束后，随机等待 {scan_interval[0]}～{scan_interval[1]} 秒再检查新消息。")
     
     while True:
         try:
@@ -1987,7 +2030,7 @@ def main_loop():
                 log_throttled("no_hwnd", "⚠️ [窗口未找到] 未检测到微信主窗口（微信可能已退出或被隐藏），持续重试中...")
         except Exception as e:
             log(f"⚠️ [主循环未捕获异常] {e}")
-        time.sleep(random.uniform(5, 20))
+        time.sleep(random.uniform(*scan_interval))
 
 if __name__ == "__main__":
     main_loop()

@@ -1,5 +1,8 @@
 import os
 import sys
+import base64
+import io
+from unittest.mock import patch
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -117,7 +120,115 @@ def run_all_tests():
     assert len(voices) == 1 and voices[0]["duration"] == 14, f"未转写语音检测异常: {voices}"
     print(f"[PASS] 5. 语音时长识别与已转写去重校验通过 (精准检出 14\" 未转写语音)")
 
-    print("\n✅ 全部多模态识图与语音自动化测试 PASS，零缺陷！")
+    test_avatar_menu_dispatch()
+    print("\n全部多模态回归测试通过")
+
+
+def test_avatar_menu_dispatch():
+    frame = Image.new("RGB", (1000, 800), (247, 247, 247))
+    draw = ImageDraw.Draw(frame)
+    layout = {"chat_start_x": 300, "header_h": 60, "input_h": 130}
+    kinds = [
+        ("文字", ["复制", "放大阅读", "翻译"]),
+        ("图片", ["复制", "另存为...", "用窗口打开"]),
+        ("表情包", ["添加到表情", "转发..."]),
+        ("未知消息类型", ["转发...", "收藏", "多选", "提醒", "引用", "删除"]),
+    ]
+    for y, width, height, color in [
+        (100, 35, 40, (231, 231, 231)),
+        (170, 100, 160, (239, 239, 239)),
+        (360, 65, 65, (230, 119, 35)),
+        (455, 175, 137, (180, 150, 120)),
+    ]:
+        draw.rectangle((319, y, 358, y + 39), fill=(65, 90, 120))
+        draw.rectangle((374, y, 374 + width, y + height), fill=color)
+    candidates = mv.find_avatar_bubbles(frame, layout)
+    assert len(candidates) == 4, candidates
+    for kind, labels in kinds:
+        assert mv.classify_message_menu(labels) == kind
+    assert mv.classify_message_menu(["收起文字"]) == "语音"
+    assert mv.classify_message_menu(["语音转文字"]) == "语音"
+    assert mv.classify_message_menu(["复制"]) is None
+
+    preview = Image.new("RGB", (950, 1100), "white")
+    with patch.object(mv, "_inspect_message_menu", side_effect=[(kind, 27, []) for kind, _ in kinds]), \
+         patch.object(mv, "_close_message_menu"), \
+         patch.object(mv.user32, "IsWindowVisible", return_value=False), \
+         patch.object(mv, "_capture_picture_preview", return_value=preview) as capture:
+        messages, unresolved = mv.read_avatar_messages(
+            1, frame, candidates, lambda _: ([(None, "在", 1)], None),
+            lambda x, y: (x, y), images=True, voice=True, ignored=[],
+        )
+    assert not unresolved
+    assert [message["kind"] for message in messages] == [kind for kind, _ in kinds]
+    capture.assert_called_once()
+    content = mv.build_typed_message_content(messages)
+    assert [part["text"] for part in content if part["type"] == "text"] == [
+        "[文字] 在", "[图片]", "[表情包]", "[未知消息类型]"
+    ]
+    encoded = content[2]["image_url"]["url"]
+    assert encoded.startswith("data:image/png;base64,")
+    with Image.open(io.BytesIO(base64.b64decode(encoded.split(",", 1)[1]))) as decoded:
+        assert decoded.size == preview.size
+    window = Image.new("RGB", (700, 600), (245, 245, 245))
+    window_draw = ImageDraw.Draw(window)
+    window_draw.rectangle((0, 0, 699, 29), fill=(210, 210, 210))
+    window_draw.rectangle((200, 30, 499, 569), fill=(90, 110, 140))
+    window_draw.point((0, 599), fill=(0, 0, 0))
+    assert mv.crop_preview_body(window).size == (300, 540)
+    print("[PASS] 6. 头像定位、菜单分类、按气泡打包和预览原尺寸编码")
+
+    # 第一条卡片无法打开菜单，后面的单字符消息仍要进入同一批请求。
+    draw.rectangle((389, 112, 391, 126), fill=(25, 25, 25))
+    draw.rectangle((389, 130, 391, 132), fill=(25, 25, 25))
+    def recognize_punctuation(_image, **options):
+        return ([["!", 0.95]], None) if options.get("use_det") is False else ([], None)
+
+    with patch.object(mv, "_inspect_message_menu", return_value=(None, None, [])):
+        messages, unresolved = mv.read_avatar_messages(
+            1, frame, [candidates[-1], candidates[0]], recognize_punctuation,
+            lambda x, y: (x, y), images=True, voice=True, ignored=[],
+        )
+    assert not unresolved
+    assert messages[0]["kind"] == "类型未确认" and messages[0]["data_url"]
+    assert messages[1]["kind"] == "文字" and messages[1]["text"] == "!"
+    print("[PASS] 7. 菜单读取失败不会挡住后续消息，单个标点可识别")
+
+    # 转写框和语音条落在同一个初始检测框里，仍需单独读取下半部分。
+    voice_frame = Image.new("RGB", (420, 240), (247, 247, 247))
+    draw = ImageDraw.Draw(voice_frame)
+    draw.rectangle((130, 20, 295, 91), fill=(236, 236, 236))
+    draw.rectangle((130, 100, 390, 171), fill=(236, 236, 236))
+    with patch.object(mv, "_inspect_message_menu", return_value=("语音", 27, [])), \
+         patch.object(mv, "_close_message_menu"):
+        messages, unresolved = mv.read_avatar_messages(
+            1, voice_frame, [((130, 20, 391, 172), 210, 72)],
+            lambda crop: ([(None, "转写正文", 1)], None) if crop.height == 72 else ([], None),
+            lambda x, y: (x, y), images=True, voice=True, ignored=[],
+        )
+    assert not unresolved and [(msg["kind"], msg["text"]) for msg in messages] == [("语音", "转写正文")]
+    assert "data_url" not in messages[0]
+    assert mv.classify_message_menu(["多选", "删除"]) == "未知消息类型"
+    messages[0]["data_url"] = "voice-screenshot"
+    messages += [
+        {"kind": "未知消息类型", "data_url": "card"},
+        {"kind": "文字", "text": "看看这个"},
+        {"kind": "图片", "data_url": "photo"},
+        {"kind": "表情包", "data_url": "sticker"},
+    ]
+    assert mv.summarize_message_types(messages) == (
+        "语音 1 条：转写正文、未知消息类型截图 1 条、文字 1 条：看看这个、图片 1 条、表情包截图 1 条"
+    )
+    print("[PASS] 8. 展开语音转写单独读取，日志按新气泡顺序显示正文")
+
+    with patch.object(mv, "_inspect_message_menu", return_value=("文字", 27, [])), \
+         patch.object(mv, "_close_message_menu"):
+        messages, unresolved = mv.read_avatar_messages(
+            1, frame, [candidates[0]], lambda _img, **_kwargs: ([], None),
+            lambda x, y: (x, y), images=True, voice=True, ignored=[],
+        )
+    assert not unresolved and messages[0]["ocr_unread"] and "data_url" not in messages[0]
+    print("[PASS] 9. 文字 OCR 未读出时只标记跳过，保留其他类型的截图兜底")
 
 
 if __name__ == "__main__":

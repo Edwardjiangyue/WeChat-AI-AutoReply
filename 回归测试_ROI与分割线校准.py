@@ -373,23 +373,27 @@ def run_all_tests():
     picture = media_vision.encode_pil_to_data_url(Image.new("RGB", (16, 16), "red"))[0]
     media = Mock(wraps=media_vision)
     media.VOICE_FAIL_HINTS = ()
-    media.detect_pending_image_bubbles.return_value = [
-        {"data_url": picture, "img_hash": "photo", "first_y": 305}
-    ]
-    media.filter_text_bubbles_overlapping_images.side_effect = lambda bubbles, images: bubbles
+    media.find_avatar_bubbles.return_value = [((515, 305, 575, 355), 400, 40)]
+    media.compute_image_perceptual_hash.return_value = "photo"
+    media.read_avatar_messages.return_value = ([{"kind": "图片", "data_url": picture}], False)
     ns["mv_engine"] = media
     ns["send_reply_instant"] = Mock(return_value=True)
     scan([], False)
-    media.detect_pending_image_bubbles.return_value = []
     for i in range(6):
+        media.compute_image_perceptual_hash.return_value = f"text-{i}"
+        media.read_avatar_messages.return_value = ([{"kind": "文字", "text": f"追问{i}"}], False)
         scan([row(515, 305, f"追问{i}")], False)
     messages = ns["requests"].post.call_args.kwargs["json"]["messages"]
     history = ns["API_CONVERSATION_HISTORY"]["张三"]
     assert messages[1:] == history[:-1] and len(messages) > 10
-    assert {"role": "user", "content": [{"type": "image_url", "image_url": {"url": picture}}]} in messages
+    assert {"role": "user", "content": [
+        {"type": "text", "text": "[图片]"}, {"type": "image_url", "image_url": {"url": picture}}
+    ]} in messages
 
     # 历史图片被接口拒绝时，用纯文字重试；原始图片仍在历史里。
     ns["requests"].post.side_effect = [Mock(status_code=422, text="unsupported image"), response]
+    media.compute_image_perceptual_hash.return_value = "latest"
+    media.read_avatar_messages.return_value = ([{"kind": "文字", "text": "再问一次"}], False)
     scan([row(515, 305, "再问一次")], False)
     fallback = ns["requests"].post.call_args.kwargs["json"]["messages"]
     assert all(isinstance(m["content"], str) for m in fallback)
@@ -401,6 +405,63 @@ def run_all_tests():
         {"role": "user", "content": "你好"}
     ]
     print("[PASS] 10. 验证长历史不截断、联系人历史不串、大模型拒图降级不丢图")
+
+    restart()
+    ns["API_CONVERSATION_HISTORY"].clear()
+    ns["requests"].post.reset_mock()
+    ns["send_reply_instant"].reset_mock()
+    ns["log"] = Mock()
+    media.compute_image_perceptual_hash.return_value = "empty-bubble"
+    media.read_avatar_messages.return_value = ([{"kind": "文字", "ocr_unread": True}], False)
+    scan([], True)
+    scan([], False)
+    ns["requests"].post.assert_not_called()
+    ns["send_reply_instant"].assert_not_called()
+    assert not ns["API_CONVERSATION_HISTORY"]
+    assert sum("本批不予回复" in call.args[0] for call in ns["log"].call_args_list) == 1
+
+    restart()
+    media.compute_image_perceptual_hash.return_value = "mixed-batch"
+    media.find_avatar_bubbles.return_value = [
+        ((515, 305, 575, 355), 380, 40), ((515, 380, 575, 430), 460, 40),
+        ((515, 460, 575, 510), 540, 40),
+    ]
+    media.read_avatar_messages.return_value = ([
+        {"kind": "文字", "ocr_unread": True}, {"kind": "文字", "text": "明天见"},
+        {"kind": "文字", "ocr_unread": True},
+    ], False)
+    scan([], True)
+    ns["requests"].post.assert_called_once()
+    sent = ns["requests"].post.call_args.kwargs["json"]["messages"][-1]["content"]
+    assert sent.splitlines() == [
+        "[本轮接收记录] 共检测到 3 条新消息，第 1、3 条文字未能读出。回答消息数量或内容时以这条记录为准，不要猜测未读出的内容。",
+        "第 2 条 [文字] 明天见",
+    ]
+    assert ns["API_CONVERSATION_HISTORY"]["张三"][-2]["content"] == sent
+    assert any("只回复其余 1 条有内容的消息" in call.args[0] for call in ns["log"].call_args_list)
+    print("[PASS] 11. 未读出的文字只记录一次，混合批次仅发送有内容的消息")
+
+    restart()
+    ns["requests"].post.reset_mock()
+    ns["log"].reset_mock()
+    media.compute_image_perceptual_hash.return_value = "ordered-batch"
+    media.find_avatar_bubbles.return_value = [
+        ((515, 305, 575, 355), 380, 40), ((515, 380, 575, 430), 460, 40),
+        ((515, 460, 575, 510), 540, 40),
+    ]
+    media.read_avatar_messages.return_value = ([
+        {"kind": "文字", "text": "第一条"},
+        {"kind": "语音", "text": "语音转写"},
+        {"kind": "文字", "text": "第二条"},
+    ], False)
+    scan([], True)
+    payload = ns["requests"].post.call_args.kwargs["json"]["messages"]
+    ordered = "[文字] 第一条\n[语音] 语音转写\n[文字] 第二条"
+    assert payload[-1] == {"role": "user", "content": ordered}
+    assert ns["API_CONVERSATION_HISTORY"]["张三"][-2] == payload[-1]
+    summary = "3 条新消息（文字 1 条：第一条、语音 1 条：语音转写、文字 1 条：第二条）"
+    assert any(summary in call.args[0] for call in ns["log"].call_args_list)
+    print("[PASS] 12. 模型请求、历史和日志保留语音与文字气泡的原始顺序")
 
 
 if __name__ == "__main__":
