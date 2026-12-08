@@ -51,5 +51,5 @@
         "max_context_chars": 1800
     },
     "enable_image_vision": true,
-    "enable_voice_to_text": false
+    "enable_voice_to_text": true
 }

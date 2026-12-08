@@ -1740,7 +1740,7 @@ def scan_and_reply_wechat(hwnd):
         log_throttled("unmatched_red", "左侧有红色提示，未匹配到允许回复的会话。", 60)
     if current_active_target:
         enable_image_vision = bool(cfg.get("enable_image_vision", True))
-        enable_voice_to_text = bool(cfg.get("enable_voice_to_text", False))
+        enable_voice_to_text = bool(cfg.get("enable_voice_to_text", True))
 
         first_batch = current_active_target not in LAST_PROCESSED_SIGNATURE
         row_unread = any(name == current_active_target for _, name in red_badge_candidates)
@@ -1961,7 +1961,7 @@ def scan_and_reply_wechat(hwnd):
                 return
 
     # -------------------------------------------------------------------------
-    # 协同通道 B: 只有确认当前会话已彻底回完(最新为我发出的绿底)，才极速切入其他白名单好友红点
+    # 处理完当前会话后，切换到其他允许回复的未读会话。
     # -------------------------------------------------------------------------
     if red_badge_candidates:
         now_ts = time.time()
@@ -1982,7 +1982,8 @@ def scan_and_reply_wechat(hwnd):
             if cand_target not in LAST_PROCESSED_SIGNATURE:
                 STARTUP_UNREAD.add(cand_target)
             LAST_CLICKED_CANDIDATE_TIME[cand_target] = now_ts
-            log(f"\n🔔 [当前已回完·极速切入] 发现白名单好友【{cand_target}】未读红点，正在锁定切入...")
+            friend_label = "白名单好友" if any(name.strip() == cand_target for name in whitelist) else "好友"
+            log(f"\n🔔 发现{friend_label}【{cand_target}】有未读消息，正在切换会话")
             # 纯后台消息点击切换会话，不激活微信、不抢键盘焦点（离屏可用，与发送前纠偏同款点击）
             
             # 点击左侧联系人项目中心位置 (sidebar_w + 0.45*(chat_start_x - sidebar_w), cand_y)

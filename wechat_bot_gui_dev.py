@@ -217,7 +217,7 @@ class WeChatBotGUI(tk.Tk):
                 "max_context_chars": 1800
             },
             "enable_image_vision": True,
-            "enable_voice_to_text": False
+            "enable_voice_to_text": True
         }
         if os.path.exists(CONFIG_FILE):
             try:
@@ -386,7 +386,7 @@ class WeChatBotGUI(tk.Tk):
         )
         self.chk_img_vision.pack(side=tk.LEFT, padx=(0, 18))
 
-        self.var_voice_text = tk.BooleanVar(value=False)
+        self.var_voice_text = tk.BooleanVar(value=True)
         self.chk_voice_text = ttk.Checkbutton(
             row_p3,
             text="🎙️ 启用好友语音自动转文字（安全触发微信「转文字」后识别回复）",
@@ -825,7 +825,7 @@ class WeChatBotGUI(tk.Tk):
         self.ent_prefix.insert(0, c.get("reply_prefix") or "[AI自动回复] ")
         self.spin_delay.set(c.get("reply_delay_seconds") or 0.0)
         self.var_img_vision.set(bool(c.get("enable_image_vision", True)))
-        self.var_voice_text.set(bool(c.get("enable_voice_to_text", False)))
+        self.var_voice_text.set(bool(c.get("enable_voice_to_text", True)))
 
         sys_prompt = (c.get("system_prompt") or DEFAULT_PROMPTS["🌟 真人日常 (默认)"]).strip()
         self.txt_prompt.delete("1.0", tk.END)
